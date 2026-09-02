@@ -136,6 +136,74 @@ Used for edge cases not covered by standard categories. Requires detailed notes.
    - Determine required action (restrict/retire)
    - Identify applicable policy reference
 
+### Report Evidence Capture & Triage (#714)
+
+Every report submitted through `POST /api/prompts/reports` now enters a
+structured triage queue with captured evidence and a forward-only lifecycle.
+
+**Evidence capture**
+
+Reporters may attach up to 10 evidence items (`url` + `kind` of
+`image` | `pdf` | `link` | `text`) at submission:
+
+```json
+POST /api/prompts/reports
+{
+  "promptId": "12345",
+  "reporterAddress": "G...",
+  "reason": "copyright",
+  "description": "Listed text matches a protected work.",
+  "evidence": [
+    { "url": "https://source.example/original.pdf", "kind": "pdf" },
+    { "url": "https://prompt-hash.example/p/mirror", "kind": "link" }
+  ]
+}
+```
+
+Evidence URLs are normalized, capped at 10 per report, and stored on the
+report record. Admin (`PATCH`) calls may append further evidence
+(`addedBy: "maintainer"`).
+
+**Triage lifecycle**
+
+Reports always enter the queue as `pending`. Maintainers move them through a
+strictly forward-only state machine — **regressions and re-opens are
+rejected with a `409`** to keep the audit trail unambiguous:
+
+```
+pending ──► investigating ──► resolved
+                 │
+                 └──────────► dismissed
+```
+
+| Status | Meaning |
+|--------|---------|
+| `pending` | Awaiting review (default on submission) |
+| `investigating` | A maintainer picked it up; evidence review in progress |
+| `resolved` | Action taken (e.g. content restricted/retired) |
+| `dismissed` | Reviewed and no action warranted |
+
+Maintainers update status and add notes/admin-supplied evidence via admin
+`PATCH`:
+
+```json
+PATCH /api/prompts/reports
+{
+  "reportId": "report_...",
+  "status": "investigating",
+  "adminNotes": "Comparing against provided source URL.",
+  "evidence": [{ "url": "https://s3.example/evidence/123.png", "kind": "image" }]
+}
+```
+
+The queue can be filtered by triage status:
+
+```
+GET /api/prompts/reports?status=investigating   # admin only
+```
+
+Escalation and follow-on moderation still follow the procedures below.
+
 ### 2. Execute Moderation Action
 
 **Authorization Required**: Admin wallet signature
@@ -242,6 +310,28 @@ const creatorPrompts = await getPromptsByCreator(config, creatorAddress);
 | **Existing Buyer** | ✅ Yes | N/A | ✅ Yes |
 | **Creator** | ✅ Yes | N/A | ✅ Yes |
 | **Admin** | ✅ Yes | ❌ No | ✅ Yes |
+
+## Cache Invalidation and Frontend Consistency
+
+Moderation decisions are stored in the DB-backed marketplace API (`/api/prompts/index`) and must be reflected on the public detail page, the marketplace listing, and the creator dashboard without serving stale cached data.
+
+### Endpoints
+
+- `GET /api/prompts/index` — public marketplace listing. Filters out prompts whose `moderationStatus` is `restricted` or `retired`.
+- `GET /api/prompts/index?walletAddress=<addr>` — creator dashboard view. Returns **all** of the creator's prompts, including moderated ones, so the current status and reason are always visible.
+- `GET /api/prompts/index?onChainId=<id>` — single-prompt moderation lookup used by the detail page to render policy state.
+
+### Consistency guarantees
+
+- The detail page (`PromptDetailPage.tsx`) and the creator dashboard (`MyPrompts.tsx`) fetch moderation state from the DB API using React Query keys `["prompt-moderation", id]` and `["creator-moderation", address]` respectively.
+- Both keys use `staleTime: 0`, `refetchOnWindowFocus: true`, and short `gcTime`, and the pages explicitly `invalidateQueries` on mount so a persisted cache can never serve a pre-moderation view.
+- The on-chain `prompt-detail` and `created-prompts` caches are invalidated on mount/focus for the same reason.
+
+### Operator checklist after a moderation action
+
+1. Confirm the DB `moderationStatus` field is set (`none` | `restricted` | `retired`) with `moderationReason` and `moderatedAt`.
+2. For marketplace-wide hiding, the public `GET /api/prompts/index` query already excludes `restricted`/`retired`.
+3. Ask the affected creator to refresh their dashboard; the invalidation logic will surface the new status and reason automatically. No manual cache purge is required.
 
 ## Audit Trail and Compliance
 

@@ -6,7 +6,8 @@ use super::types::{
     Prompt, PromptHashTrait, PromptSaleStatus, PurchaseDispute, PurchaseEscrow, SettlementStatus,
     SignedDiscountAuthorization, Split,
 };
-use soroban_sdk::{contract, contractimpl, token, Address, Bytes, BytesN, Env, String, Vec};
+use soroban_sdk::{contract, contractimpl, token, Address, Bytes, BytesN, Env, IntoVal, String, Val, Vec};
+use soroban_sdk::xdr::ToXdr;
 use stellar_access::ownable::{self as ownable, Ownable};
 use stellar_macros::only_owner;
 
@@ -36,6 +37,23 @@ const MAX_BULK_PURCHASE_SIZE: u32 = 20;
 // pending escrow. After it elapses with no open dispute, settlement becomes
 // permissionless (#541).
 const DISPUTE_WINDOW_SECS: u64 = 3 * 24 * 60 * 60;
+
+/// Canonical listing snapshot hash over the fields a buyer signs: id, owner,
+/// price, asset, version (revision), and expiry. Mirrors the off-chain
+/// `computeListingSnapshotHash` so the same listing always hashes identically
+/// across environments, binding off-chain purchase authorizations to the exact
+/// on-chain listing state (#698).
+fn listing_snapshot_hash(env: &Env, prompt: &Prompt) -> BytesN<32> {
+    let mut buf: Vec<Val> = Vec::new(env);
+    buf.push_back((prompt.id as u128).into_val(env));
+    buf.push_back(prompt.creator.to_val());
+    buf.push_back(prompt.price_stroops.into_val(env));
+    buf.push_back(prompt.asset.to_val());
+    buf.push_back((prompt.revision as u128).into_val(env));
+    buf.push_back((prompt.expires_at as u128).into_val(env));
+    let raw = env.crypto().sha256(&buf.to_xdr(env));
+    BytesN::from_array(env, &raw.to_array())
+}
 
 #[contract]
 pub struct PromptHashContract;
@@ -123,6 +141,7 @@ impl PromptHashTrait for PromptHashContract {
             splits: listing.splits,
             revision: 0,
             tags: listing.tags,
+            license_terms_hash: listing.license_terms_hash.clone(),
         };
 
         Storage::save_prompt(&env, &prompt)?;
@@ -163,10 +182,14 @@ impl PromptHashTrait for PromptHashContract {
         status: PromptSaleStatus,
         reason: super::types::ModerationReason,
         policy_reference: soroban_sdk::String,
+        reverses_timestamp: u64,
     ) -> Result<(), Error> {
         admin.require_auth();
         let owner = ownable::get_owner(&env).ok_or(Error::Unauthorized)?;
         ensure(owner == admin, Error::Unauthorized)?;
+
+        // Ensure structured evidence reference is provided
+        ensure(!policy_reference.is_empty(), Error::InvalidMetadata)?;
 
         let mut prompt = Storage::require_prompt(&env, prompt_id)?;
         ensure(
@@ -175,26 +198,49 @@ impl PromptHashTrait for PromptHashContract {
         )?;
         ensure(prompt.status != status, Error::InvalidStatusTransition)?;
 
+        // If this action reverses a prior moderation decision, verify the original action record exists
+        if reverses_timestamp != 0 {
+            let _orig = Storage::get_moderation_record(&env, prompt_id, reverses_timestamp)?;
+        }
+
+        let previous_state = prompt.status.clone();
         let now = env.ledger().timestamp();
         
-        // Store moderation audit record
+        // Store moderation audit record with durable evidence trail and reversal link
         let moderation_record = super::types::ModerationRecord {
             prompt_id,
             moderator: admin.clone(),
             action: status.clone(),
+            previous_state: previous_state.clone(),
             reason: reason.clone(),
             policy_reference: policy_reference.clone(),
             timestamp: now,
+            reverses_timestamp,
         };
-        let key = super::types::DataKey::ModerationRecord(prompt_id, now);
-        env.storage().persistent().set(&key, &moderation_record);
-        Storage::extend_key_ttl(&env, &key);
+        Storage::set_moderation_record(&env, &moderation_record);
 
         prompt.status = status.clone();
         Storage::update_prompt(&env, &prompt);
         Storage::update_status_indexes(&env, &prompt);
-        Events::emit_prompt_admin_moderated(&env, prompt_id, admin, status, reason, policy_reference);
+        Events::emit_prompt_admin_moderated(
+            &env,
+            prompt_id,
+            admin,
+            status,
+            previous_state,
+            reason,
+            policy_reference,
+            reverses_timestamp,
+        );
         Ok(())
+    }
+
+    fn get_moderation_record(
+        env: Env,
+        prompt_id: u64,
+        timestamp: u64,
+    ) -> Result<super::types::ModerationRecord, Error> {
+        Storage::get_moderation_record(&env, prompt_id, timestamp)
     }
 
     fn set_prompt_max_supply(
@@ -1172,6 +1218,20 @@ impl PromptHashTrait for PromptHashContract {
 
     fn get_prompt(env: Env, prompt_id: u64) -> Result<Prompt, Error> {
         Storage::require_prompt(&env, prompt_id)
+    }
+
+    fn listing_snapshot_hash(env: Env, prompt_id: u64) -> Result<BytesN<32>, Error> {
+        let prompt = Storage::require_prompt(&env, prompt_id)?;
+        Ok(listing_snapshot_hash(&env, &prompt))
+    }
+
+    fn verify_listing_snapshot(
+        env: Env,
+        prompt_id: u64,
+        expected: BytesN<32>,
+    ) -> Result<bool, Error> {
+        let current = Self::listing_snapshot_hash(env, prompt_id)?;
+        Ok(current == expected)
     }
 
     fn get_all_prompts(env: Env) -> Result<Vec<Prompt>, Error> {

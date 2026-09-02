@@ -16,6 +16,8 @@ This document describes the creator profile system, verification process, and se
 
 Creator profiles allow marketplace sellers to establish identity, build reputation, and provide social proof to potential buyers. Profiles include display information, external links, and optional verification badges granted by platform administrators.
 
+The profile shown on a listing always corresponds to the wallet that currently owns the indexed listing. Because the Soroban `Prompt.creator` is immutable, an approved off-chain ownership transfer (see `docs/architecture.md`) re-points the listing to the recipient wallet's `User` record, so the recipient's profile and payout attribution apply from that point forward.
+
 ### Key Features
 
 - **Identity Display**: Custom display name, bio, avatar
@@ -426,6 +428,55 @@ testUrls.forEach(url => {
 2. Check audit logs for error messages
 3. Ensure proper API request format
 4. Review admin authorization flow
+
+## Dashboard & Seller Analytics
+
+Creators get operational insight into how buyers discover, purchase, refund,
+and unlock their prompts via a privacy-safe analytics surface (`#711`).
+
+### Metrics
+
+| Metric | Derivation | Privacy note |
+|--------|-----------|--------------|
+| **Conversion rate** | purchases / views | Aggregated only |
+| **Refund rate** | refunded purchases / purchases | Aggregated only |
+| **Unlock success rate** | 1 − unlock failures / purchases | Aggregated only |
+| **Satisfaction** | positive reviews / reviews | Aggregated only |
+| **Active buyers** | unique buyer cohorts (suppressed below minimum cohort) | Identity redacted |
+
+### API
+
+`GET /api/prompts/creator/:walletAddress/analytics/support-metrics`
+
+Returns the `SellerAnalytics` shape in `src/lib/analytics/sellerAnalytics.ts`:
+
+```json
+{
+  "success": true,
+  "analytics": {
+    "windowDays": 30,
+    "cohort": { "activeBuyers": 12, "buyerIdentitiesRedacted": true },
+    "totals": { "views": 420, "purchases": 38, "refunds": 2, "unlockFailures": 4, "reviews": 11 },
+    "metrics": {
+      "conversionRate": 0.0904,
+      "refundRate": 0.0526,
+      "unlockSuccessRate": 0.8947,
+      "satisfactionRate": 0.8181,
+      "averageRating": 4.3
+    },
+    "unlockFailuresByReason": { "integrity_failure": 3, "no_access": 1 }
+  }
+}
+```
+
+Buyer wallet addresses never appear in this payload — identities are consumed
+only at the aggregation boundary and suppressed below the minimum cohort size.
+
+### UI
+
+- `src/pages/sell/page.tsx` — **Analytics** view renders `SellerAnalyticsWidget`.
+- `src/pages/profile/page.tsx` — My Inventory tab renders `SellerAnalyticsWidget`
+  beneath `CreatorDashboard`.
 
 ## Related Documentation
 

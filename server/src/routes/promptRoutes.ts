@@ -12,14 +12,22 @@ import {
   UnsavePrompt,
   GetPriceHistory,
   GetPromptsByContentHash,
+  CheckSimilarity,
 } from "../controllers/controllers";
 import {
   GetCreatorSalesAnalytics,
+  GetCreatorSupportMetrics,
   GetPurchaseTransactions,
   GetCreatorPayoutStatement,
   GetIntegrityReport,
   TriggerIntegrityCheck,
 } from "../controllers/purchaseControllers";
+import {
+  RequestOwnershipTransfer,
+  GetOwnershipTransfers,
+  RespondOwnershipTransfer,
+  CancelOwnershipTransfer,
+} from "../controllers/transferControllers";
 import { requireAdminScope } from "../middleware/adminAuth";
 
 export const promptRouter = express.Router();
@@ -53,6 +61,10 @@ promptRouter.get("/buyer/:walletAddress/saved", GetSavedPrompts);
 promptRouter.get("/buyer/:walletAddress/transactions", GetPurchaseTransactions);
 promptRouter.get("/creator/:walletAddress/analytics", GetCreatorSalesAnalytics);
 promptRouter.get(
+  "/creator/:walletAddress/analytics/support-metrics",
+  GetCreatorSupportMetrics,
+);
+promptRouter.get(
   "/creator/:walletAddress/payout-statement",
   GetCreatorPayoutStatement,
 );
@@ -60,6 +72,9 @@ promptRouter.get("/creator/:walletAddress/drafts", GetDraftPrompts);
 
 // Content hash lookup for duplicate detection (#333)
 promptRouter.get("/hash/:contentHash", GetPromptsByContentHash);
+
+// Semantic similarity check for anti-plagiarism
+promptRouter.post("/similarity/check", CheckSimilarity);
 
 // Preview analytics (#257)
 promptRouter.post("/preview", RecordPreview);
@@ -89,6 +104,17 @@ promptRouter.post(
   requireAdminScope("integrity:write"),
   TriggerIntegrityCheck,
 );
+
+// ── Ownership transfer (#708) — OFF-CHAIN two-phase handoff ───────────────────
+// The Soroban contract's Prompt.creator is immutable, so handing a listing to
+// a new operator is coordinated here: the current owner requests a transfer
+// and the recipient approves or rejects it. Approval re-points the indexed
+// Prompt.owner (affects analytics/payout attribution). Both actions require a
+// wallet signature. See docs/architecture.md before extending this surface.
+promptRouter.post("/transfers/request", RequestOwnershipTransfer);
+promptRouter.get("/transfers/:walletAddress", GetOwnershipTransfers);
+promptRouter.post("/transfers/:transferId/respond", RespondOwnershipTransfer);
+promptRouter.post("/transfers/:transferId/cancel", CancelOwnershipTransfer);
 
 // ── User Preference (non-authoritative, wallet-signature required) ────────────
 promptRouter.post("/buyer/save", SavePrompt);
